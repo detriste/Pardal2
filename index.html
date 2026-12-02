@@ -1,0 +1,473 @@
+<!doctype html><html><head><meta charset=utf8><meta name=viewport content="width=device-width,initial-scale=1,viewport-fit=cover"><style>:root{color-scheme:light;box-sizing:border-box;padding-top:env(safe-area-inset-top,0px);padding-bottom:env(safe-area-inset-bottom,0px)}html{scroll-padding-top:env(safe-area-inset-top,0px)}body{margin:0;padding:0;font:14px -apple-system,BlinkMacSystemFont,sans-serif;background:#fff;color:#000}img{max-width:100%}[hidden]:not([hidden=until-found i]){display:none!important}</style></head><body>
+<title>FarmaGest</title>
+<meta name="claude:viewport-fit-sides" content="cover">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=IBM+Plex+Sans:wght@400;500;600&family=IBM+Plex+Mono:wght@400;500&display=swap" rel="stylesheet">
+<link rel="stylesheet" href="styles.css">
+
+<div class="app">
+  <aside class="side">
+    <div class="side-in">
+      <div class="brand">
+        <svg width="34" height="34" viewBox="0 0 34 34" aria-hidden="true"><rect width="34" height="34" rx="7" fill="#0b6e7a"/><path d="M14 8h6v6h6v6h-6v6h-6v-6H8v-6h6z" fill="#fff"/></svg>
+        <div><b>FarmaGest</b><small>Gestão de estoque</small></div>
+      </div>
+      <nav class="nav" id="nav" aria-label="Principal"></nav>
+      <div class="side-foot">
+        <div class="dbstat" id="dbstat"></div>
+        <div id="dbnote">Os registros ficam no banco MySQL (farmagest) e são compartilhados com quem acessa o sistema.</div>
+      </div>
+    </div>
+  </aside>
+  <main class="main"><div id="view"></div></main>
+</div>
+<div class="overlay" id="overlay" hidden></div>
+<div class="toast" id="toast" role="status" hidden></div>
+
+<script>
+(function(){
+'use strict';
+var $=function(s,r){return (r||document).querySelector(s)};
+var esc=function(s){return String(s==null?'':s).replace(/[&<>"']/g,function(c){return {'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]})};
+var pad=function(n){return String(n).padStart(2,'0')};
+var iso=function(d){return d.getFullYear()+'-'+pad(d.getMonth()+1)+'-'+pad(d.getDate())};
+var todayIso=function(){return iso(new Date())};
+var addDays=function(n){var d=new Date();d.setDate(d.getDate()+n);return iso(d)};
+var parse=function(s){var p=s.split('-').map(Number);return new Date(p[0],p[1]-1,p[2])};
+var daysTo=function(s){return Math.round((parse(s)-parse(todayIso()))/86400000)};
+var fmtDate=function(s){return s?s.split('-').reverse().join('/'):'—'};
+var nf=new Intl.NumberFormat('pt-BR');
+var UNITS=['comprimidos','cápsulas','ampolas','frascos','bolsas','caixas','unidades'];
+
+/* ---------- banco de dados ---------- */
+/* Coleções: medicamentos, funcionarios, movimentacoes.
+   O saldo de cada medicamento é calculado: estoque inicial (base) + entradas − saídas ± ajustes.
+   Assim, duas pessoas registrando saídas ao mesmo tempo nunca sobrescrevem o saldo uma da outra. */
+var COL={meds:'medicamentos',emps:'funcionarios',moves:'movimentacoes'};
+var DB=null;
+var dbState='sync';            // sync | ok | slow | off
+var perms={write:true,edit:true};
+var C={meds:[],emps:[],moves:[]};
+var loaded={meds:false,emps:false,moves:false};
+var S={demo:false,meds:[],emps:[],moves:[]};
+
+function derive(){
+  var net={};
+  C.moves.forEach(function(m){
+    var d=m.type==='saida'?-m.qty:m.qty;
+    net[m.medId]=(net[m.medId]||0)+d;
+  });
+  S.meds=C.meds.map(function(m){return Object.assign({},m,{qty:(m.base||0)+(net[m.id]||0)})});
+  S.emps=C.emps;S.moves=C.moves;
+  S.demo=C.meds.some(function(x){return x.demo})||C.emps.some(function(x){return x.demo})||C.moves.some(function(x){return x.demo});
+}
+var allLoaded=function(){return loaded.meds&&loaded.emps&&loaded.moves};
+var getMed=function(id){return S.meds.filter(function(m){return m.id===id})[0]};
+var getEmp=function(id){return S.emps.filter(function(e){return e.id===id})[0]};
+
+function errMsg(e){
+  if(e&&e.fromServer)return e.message;
+  return 'Não foi possível salvar agora. Verifique se o servidor está ligado e tente de novo.';
+}
+/* Chamada à API (server.js). Mensagens de erro do banco chegam prontas em e.message. */
+async function api(method,url,body){
+  var r=await fetch(url,{method:method,headers:body?{'Content-Type':'application/json'}:{},body:body?JSON.stringify(body):undefined});
+  var data=null;try{data=await r.json()}catch(x){}
+  if(!r.ok){var er=new Error((data&&data.erro)||'Erro ao falar com o servidor.');er.fromServer=true;throw er}
+  return data;
+}
+
+var rafId=0;
+function scheduleRender(){if(rafId)return;rafId=requestAnimationFrame(function(){rafId=0;render()})}
+/* Carrega tudo do MySQL (via server.js). Roda ao abrir, depois de cada gravação e a cada 15 s,
+   para que várias pessoas vejam as alterações umas das outras. */
+async function loadAll(){
+  try{
+    var r=await Promise.all([api('GET','/api/medicamentos'),api('GET','/api/funcionarios'),api('GET','/api/movimentacoes')]);
+    C.meds=r[0];C.emps=r[1];C.moves=r[2];
+    loaded.meds=loaded.emps=loaded.moves=true;
+    dbState='ok';
+  }catch(e){
+    dbState=allLoaded()?'slow':'off';
+  }
+  derive();scheduleRender();
+}
+async function initDb(){
+  DB=true;
+  await loadAll();
+  setInterval(loadAll,15000);
+}
+
+var ui={medQ:'',medF:'todos',moveQ:'',moveT:'saida',empQ:'',empF:'todos'};
+var sortedMoves=function(){return S.moves.slice().sort(function(a,b){return a.date<b.date?1:a.date>b.date?-1:(b.ts||0)-(a.ts||0)})};
+
+/* ---------- regras ---------- */
+function flags(m){
+  var d=daysTo(m.val),f=[];
+  if(d<0)f.push({k:'venc',t:'Vencido',c:'crit'});
+  else if(d===0)f.push({k:'vencendo',t:'Vence hoje',c:'warn'});
+  else if(d<=60)f.push({k:'vencendo',t:'Vence em '+d+' d',c:'warn'});
+  if(m.qty<=0)f.push({k:'baixo',t:'Sem estoque',c:'crit'});
+  else if(m.qty<=m.min)f.push({k:'baixo',t:'Estoque baixo',c:'warn'});
+  return f;
+}
+var hasFlag=function(m,k){return flags(m).some(function(x){return x.k===k})};
+function relVal(m){
+  var d=daysTo(m.val);
+  if(d<0)return 'venceu há '+(-d)+' d';
+  if(d===0)return 'vence hoje';
+  if(d<=90)return 'em '+d+' d';
+  return '';
+}
+var pills=function(m){
+  var f=flags(m);
+  if(!f.length)return '<span class="pill ok">Regular</span>';
+  return f.map(function(x){return '<span class="pill '+x.c+'">'+esc(x.t)+'</span>'}).join('');
+};
+var emptyMsg=function(txt){
+  if(dbState==='off')return 'Banco de dados indisponível.';
+  if(!allLoaded())return dbState==='slow'?'Ainda sem resposta do banco de dados. Os dados podem estar desatualizados.':'Carregando dados do banco…';
+  return txt;
+};
+
+/* ---------- ícones ---------- */
+var IC={
+  painel:'<svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="3" width="7" height="9"/><rect x="14" y="3" width="7" height="5"/><rect x="14" y="12" width="7" height="9"/><rect x="3" y="16" width="7" height="5"/></svg>',
+  estoque:'<svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M21 8l-9-5-9 5v8l9 5 9-5z"/><path d="M3 8l9 5 9-5M12 13v8"/></svg>',
+  saidas:'<svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M4 12h12M12 6l6 6-6 6"/><path d="M4 4v16"/></svg>',
+  funcionarios:'<svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><circle cx="9" cy="8" r="3.5"/><path d="M2.5 20c0-3.6 2.9-6 6.5-6s6.5 2.4 6.5 6"/><path d="M16 4.6a3.5 3.5 0 010 6.8M18 14.4c2 .7 3.5 2.6 3.5 5.6"/></svg>'
+};
+var ROUTES=[['painel','Painel'],['estoque','Estoque'],['saidas','Saídas'],['funcionarios','Funcionários']];
+var route=function(){var h=(location.hash||'').replace('#','');return ROUTES.some(function(r){return r[0]===h})?h:'painel'};
+
+/* ---------- views ---------- */
+function banner(){
+  var h='';
+  if(dbState==='off')h+='<div class="banner crit"><span>Não foi possível conectar ao servidor. Confira se o MySQL está ligado e se o servidor está rodando (npm start).</span><button class="btn btn-sm" data-act="retry">Tentar de novo</button></div>';
+  else if(dbState==='slow')h+='<div class="banner"><span>O servidor parou de responder. O que aparece pode estar desatualizado.</span><button class="btn btn-sm" data-act="retry">Tentar de novo</button></div>';
+  return h;
+}
+function head(title,sub,btn){return '<div class="page-head"><div><h1>'+title+'</h1><p>'+sub+'</p></div><div class="actions">'+btn+'</div></div>'}
+var btnNew=function(act,label){return '<button class="btn btn-primary" data-act="'+act+'">'+label+'</button>'};
+
+function vPainel(){
+  var hoje=new Date().toLocaleDateString('pt-BR',{weekday:'long',day:'numeric',month:'long',year:'numeric'});
+  var total=S.meds.reduce(function(a,m){return a+Math.max(0,m.qty)},0);
+  var baixos=S.meds.filter(function(m){return hasFlag(m,'baixo')}).length;
+  var venc=S.meds.filter(function(m){return hasFlag(m,'venc')}).length;
+  var vencendo=S.meds.filter(function(m){return hasFlag(m,'vencendo')}).length;
+  var attn=S.meds.filter(function(m){return flags(m).length}).sort(function(a,b){
+    var sa=flags(a).some(function(x){return x.c==='crit'})?0:1,sb=flags(b).some(function(x){return x.c==='crit'})?0:1;
+    return sa-sb||daysTo(a.val)-daysTo(b.val)}).slice(0,6);
+  var days=[],i;
+  for(i=6;i>=0;i--){days.push({d:addDays(-i),u:0})}
+  S.moves.forEach(function(m){if(m.type!=='saida')return;days.forEach(function(x){if(x.d===m.date)x.u+=m.qty})});
+  var mx=Math.max.apply(null,days.map(function(x){return x.u}));
+  var wd=['dom','seg','ter','qua','qui','sex','sáb'];
+  var bars=mx===0?'<p class="empty">'+esc(emptyMsg('Nenhuma saída nos últimos 7 dias.'))+'</p>':'<div class="bars">'+days.map(function(x){
+    var h=x.u?Math.max(3,Math.round(x.u/mx*100)):0;
+    return '<div class="bar" title="'+fmtDate(x.d)+': '+x.u+' unidades"><b>'+(x.u?nf.format(x.u):'')+'</b><i class="'+(x.u?'':'zero')+'" style="height:'+(h||1)+'%"></i><span>'+wd[parse(x.d).getDay()]+' '+x.d.slice(8)+'</span></div>'}).join('')+'</div>';
+  var recent=sortedMoves().slice(0,6);
+  var attnEmpty=S.meds.length?'Nenhum item precisa de atenção.':'Cadastre o primeiro medicamento na aba Estoque para ver os alertas aqui.';
+  return banner()+head('Painel','Situação do estoque em '+esc(hoje),perms.write?btnNew('new-move','Registrar saída'):'')+
+  '<div class="kpis">'+
+   '<div class="kpi"><div class="l">Medicamentos</div><div class="v">'+nf.format(S.meds.length)+'</div><div class="s">itens cadastrados</div></div>'+
+   '<div class="kpi"><div class="l">Unidades em estoque</div><div class="v">'+nf.format(total)+'</div><div class="s">soma de todos os itens</div></div>'+
+   '<div class="kpi"><div class="l">Abaixo do mínimo</div><div class="v '+(baixos?'warn':'')+'">'+baixos+'</div><div class="s">itens para repor</div></div>'+
+   '<div class="kpi"><div class="l">Vencidos / a vencer</div><div class="v '+(venc?'crit':vencendo?'warn':'')+'">'+venc+' / '+vencendo+'</div><div class="s">vencidos / em até 60 dias</div></div>'+
+  '</div>'+
+  '<div class="grid2">'+
+   '<section class="panel"><div class="panel-h"><h2>Atenção necessária</h2><button class="btn-link" data-act="go" data-v="estoque">Ver estoque</button></div>'+
+    (attn.length?'<ul class="alerts">'+attn.map(function(m){return '<li><div class="who"><div class="nm">'+esc(m.nome)+'</div><div class="sm">'+nf.format(m.qty)+' '+esc(m.un)+' · mínimo '+nf.format(m.min)+' · validade '+fmtDate(m.val)+'</div></div><div>'+pills(m)+'</div></li>'}).join('')+'</ul>':'<p class="empty">'+esc(emptyMsg(attnEmpty))+'</p>')+
+   '</section>'+
+   '<section class="panel"><div class="panel-h"><h2>Saídas por dia</h2><span class="sub">unidades, últimos 7 dias</span></div><div class="panel-b">'+bars+'</div></section>'+
+  '</div>'+
+  '<section class="panel"><div class="panel-h"><h2>Últimas movimentações</h2><button class="btn-link" data-act="go" data-v="saidas">Ver todas</button></div><div class="tbl-wrap"><table><thead><tr><th>Data</th><th>Medicamento</th><th class="r">Quantidade</th><th>Destino</th><th>Responsável</th></tr></thead><tbody>'+
+   (recent.length?recent.map(function(m){return moveRow(m,false)}).join(''):'<tr><td colspan="5" class="empty">'+esc(emptyMsg('Nenhuma movimentação registrada.'))+'</td></tr>')+
+  '</tbody></table></div></section>';
+}
+function moveRow(m,rec){
+  var q;
+  if(m.type==='entrada')q='<span class="qty-in num">+'+nf.format(m.qty)+'</span>';
+  else if(m.type==='ajuste')q='<span class="'+(m.qty>=0?'qty-in':'qty-out')+' num">'+(m.qty>=0?'+':'−')+nf.format(Math.abs(m.qty))+'</span>';
+  else q='<span class="qty-out num">−'+nf.format(m.qty)+'</span>';
+  var tag=m.type==='entrada'?' <span class="pill info">Entrada</span>':m.type==='ajuste'?' <span class="pill neutral">Ajuste</span>':'';
+  return '<tr><td class="num">'+fmtDate(m.date)+'</td><td><div class="nm">'+esc(m.med)+'</div>'+(m.obs?'<div class="sm">'+esc(m.obs)+'</div>':'')+'</td><td class="r">'+q+' <span class="sm">'+esc(m.un)+'</span></td><td>'+esc(m.dest)+tag+'</td><td>'+esc(m.emp||'—')+'</td>'+(rec?'<td class="mono">'+esc(m.rec||'—')+'</td>':'')+'</tr>';
+}
+
+function chipsHtml(g,cur,items){
+  return '<div class="chips">'+items.map(function(it){return '<button class="chip" data-act="chip" data-g="'+g+'" data-v="'+it[0]+'" aria-pressed="'+(cur===it[0])+'">'+it[1]+(it[2]!=null?'<span class="c">'+it[2]+'</span>':'')+'</button>'}).join('')+'</div>';
+}
+function medFiltered(){
+  var q=ui.medQ.trim().toLowerCase();
+  return S.meds.filter(function(m){
+    if(q&&((m.nome||'')+' '+(m.lote||'')+' '+(m.loc||'')).toLowerCase().indexOf(q)<0)return false;
+    var f=ui.medF;
+    if(f==='baixo')return hasFlag(m,'baixo');
+    if(f==='vencendo')return hasFlag(m,'vencendo');
+    if(f==='venc')return hasFlag(m,'venc');
+    if(f==='ctrl')return m.ctrl;
+    return true;
+  }).sort(function(a,b){return a.nome.localeCompare(b.nome,'pt-BR')});
+}
+function medRows(){
+  var l=medFiltered();
+  if(!l.length)return '<tr><td colspan="7" class="empty">'+esc(emptyMsg(S.meds.length?'Nenhum medicamento encontrado com esse filtro.':'Nenhum medicamento cadastrado. Use “Novo medicamento” para começar.'))+'</td></tr>';
+  return l.map(function(m){
+    var r=relVal(m);
+    return '<tr><td><div class="nm">'+esc(m.nome)+(m.ctrl?' <span class="pill neutral">Controlado</span>':'')+'</div><div class="sm">'+esc(m.loc||'Sem local definido')+'</div></td>'+
+    '<td class="mono">'+esc(m.lote||'—')+'</td>'+
+    '<td class="num">'+fmtDate(m.val)+(r?'<div class="sm">'+r+'</div>':'')+'</td>'+
+    '<td class="r"><span class="num nm">'+nf.format(m.qty)+'</span> <span class="sm">'+esc(m.un)+'</span></td>'+
+    '<td class="r num sm">'+nf.format(m.min)+'</td>'+
+    '<td>'+pills(m)+'</td>'+
+    '<td>'+(perms.write?'<div class="row-actions"><button class="btn btn-sm" data-act="restock" data-id="'+esc(m.id)+'">Repor</button><button class="btn btn-sm" data-act="edit-med" data-id="'+esc(m.id)+'">Editar</button></div>':'')+'</td></tr>';
+  }).join('');
+}
+function vEstoque(){
+  var c=function(f){return S.meds.filter(function(m){return f(m)}).length};
+  return banner()+head('Estoque','Cadastro, validade e nível mínimo de cada medicamento',perms.write?btnNew('new-med','Novo medicamento'):'')+
+  '<section class="panel"><div class="toolbar"><input class="search" id="med-q" type="search" placeholder="Buscar por nome, lote ou local" aria-label="Buscar medicamento" value="'+esc(ui.medQ)+'">'+
+   chipsHtml('med',ui.medF,[['todos','Todos',S.meds.length],['baixo','Estoque baixo',c(function(m){return hasFlag(m,'baixo')})],['vencendo','Vencendo',c(function(m){return hasFlag(m,'vencendo')})],['venc','Vencidos',c(function(m){return hasFlag(m,'venc')})],['ctrl','Controlados',c(function(m){return m.ctrl})]])+
+  '</div><div class="tbl-wrap"><table><thead><tr><th>Medicamento</th><th>Lote</th><th>Validade</th><th class="r">Em estoque</th><th class="r">Mínimo</th><th>Situação</th><th></th></tr></thead><tbody id="med-rows">'+medRows()+'</tbody></table></div></section>';
+}
+
+function moveFiltered(){
+  var q=ui.moveQ.trim().toLowerCase();
+  return sortedMoves().filter(function(m){
+    if(ui.moveT!=='todas'&&m.type!==ui.moveT)return false;
+    return !q||((m.med||'')+' '+(m.dest||'')+' '+(m.emp||'')+' '+(m.rec||'')).toLowerCase().indexOf(q)>=0;
+  });
+}
+function moveRows(){
+  var l=moveFiltered();
+  if(!l.length)return '<tr><td colspan="6" class="empty">'+esc(emptyMsg('Nenhuma movimentação encontrada.'))+'</td></tr>';
+  return l.map(function(m){return moveRow(m,true)}).join('');
+}
+function vSaidas(){
+  var n=function(t){return S.moves.filter(function(m){return m.type===t}).length};
+  return banner()+head('Saídas','Registro de tudo que saiu do estoque, com responsável e destino',perms.write?btnNew('new-move','Registrar saída'):'')+
+  '<section class="panel"><div class="toolbar"><input class="search" id="move-q" type="search" placeholder="Buscar medicamento, destino ou responsável" aria-label="Buscar movimentação" value="'+esc(ui.moveQ)+'">'+
+   chipsHtml('move',ui.moveT,[['saida','Saídas',n('saida')],['entrada','Entradas (reposições)',n('entrada')],['todas','Todas',S.moves.length]])+
+  '</div><div class="tbl-wrap"><table><thead><tr><th>Data</th><th>Medicamento</th><th class="r">Quantidade</th><th>Destino</th><th>Responsável</th><th>Nº da receita</th></tr></thead><tbody id="move-rows">'+moveRows()+'</tbody></table></div></section>';
+}
+
+function empFiltered(){
+  var q=ui.empQ.trim().toLowerCase();
+  return S.emps.filter(function(e){
+    if(ui.empF!=='todos'&&e.status!==ui.empF)return false;
+    return !q||((e.nome||'')+' '+(e.cargo||'')+' '+(e.setor||'')+' '+(e.mat||'')).toLowerCase().indexOf(q)>=0;
+  }).sort(function(a,b){return a.nome.localeCompare(b.nome,'pt-BR')});
+}
+function empRows(){
+  var l=empFiltered();
+  if(!l.length)return '<tr><td colspan="8" class="empty">'+esc(emptyMsg(S.emps.length?'Nenhum funcionário encontrado.':'Nenhum funcionário cadastrado. Use “Novo funcionário” para começar.'))+'</td></tr>';
+  return l.map(function(e){
+    var n=S.moves.filter(function(m){return m.empId===e.id&&m.type==='saida'}).length;
+    var c=e.status==='Ativo'?'ok':e.status==='Afastado'?'warn':'neutral';
+    return '<tr><td><div class="nm">'+esc(e.nome)+'</div><div class="sm">'+esc(e.email||'')+'</div></td><td>'+esc(e.cargo)+'</td><td>'+esc(e.setor)+'</td><td class="mono">'+esc(e.mat)+'</td><td class="num">'+fmtDate(e.adm)+'</td><td><span class="pill '+c+'">'+esc(e.status)+'</span></td><td class="r num">'+n+'</td><td>'+(perms.edit?'<div class="row-actions"><button class="btn btn-sm" data-act="edit-emp" data-id="'+esc(e.id)+'">Editar</button></div>':'')+'</td></tr>';
+  }).join('');
+}
+function vFuncionarios(){
+  var c=function(s){return S.emps.filter(function(e){return e.status===s}).length};
+  var sub=perms.edit?'Quem pode retirar medicamentos e a que setor pertence':'Quem pode retirar medicamentos. Somente editores alteram este cadastro.';
+  return banner()+head('Funcionários',sub,perms.edit?btnNew('new-emp','Novo funcionário'):'')+
+  '<section class="panel"><div class="toolbar"><input class="search" id="emp-q" type="search" placeholder="Buscar por nome, cargo, setor ou matrícula" aria-label="Buscar funcionário" value="'+esc(ui.empQ)+'">'+
+   chipsHtml('emp',ui.empF,[['todos','Todos',S.emps.length],['Ativo','Ativos',c('Ativo')],['Afastado','Afastados',c('Afastado')],['Desligado','Desligados',c('Desligado')]])+
+  '</div><div class="tbl-wrap"><table><thead><tr><th>Nome</th><th>Cargo</th><th>Setor</th><th>Matrícula</th><th>Admissão</th><th>Status</th><th class="r">Saídas</th><th></th></tr></thead><tbody id="emp-rows">'+empRows()+'</tbody></table></div></section>';
+}
+
+/* ---------- render ---------- */
+function render(){
+  var r=route();
+  var ae=document.activeElement,fid=null,ss=null,se=null;
+  if(ae&&ae.id&&$('#view').contains(ae)){fid=ae.id;try{ss=ae.selectionStart;se=ae.selectionEnd}catch(e){}}
+  var baixos=S.meds.filter(function(m){return flags(m).length}).length;
+  $('#nav').innerHTML=ROUTES.map(function(x){
+    var n=x[0]==='estoque'&&baixos?'<span class="n alert" title="Itens que precisam de atenção">'+baixos+'</span>':'';
+    return '<a href="#'+x[0]+'"'+(x[0]===r?' aria-current="page"':'')+'>'+IC[x[0]]+x[1]+n+'</a>';
+  }).join('');
+  var st={ok:['ok','Banco de dados conectado'],sync:['sync','Sincronizando…'],slow:['sync','Sem resposta do banco'],off:['off','Banco de dados indisponível']}[dbState];
+  $('#dbstat').innerHTML='<span class="dot '+st[0]+'"></span>'+st[1];
+  $('#view').innerHTML=({painel:vPainel,estoque:vEstoque,saidas:vSaidas,funcionarios:vFuncionarios})[r]();
+  if(fid){var nn=document.getElementById(fid);if(nn){nn.focus();try{if(ss!=null)nn.setSelectionRange(ss,se)}catch(e){}}}
+}
+
+/* ---------- modal / toast ---------- */
+var armed=null,saving=false;
+function openModal(title,body,foot){
+  var o=$('#overlay');
+  o.innerHTML='<div class="modal" role="dialog" aria-modal="true" aria-label="'+esc(title)+'"><div class="modal-h"><h2>'+esc(title)+'</h2><button class="x" data-act="close" aria-label="Fechar">×</button></div><form class="form" id="mform" novalidate><div class="modal-b form">'+body+'<p class="err" id="err" role="alert"></p></div><div class="modal-f">'+foot+'</div></form></div>';
+  o.hidden=false;armed=null;saving=false;
+  var f=o.querySelector('input:not([type=hidden]):not([disabled]),select');if(f)f.focus();
+}
+function closeModal(){var o=$('#overlay');o.hidden=true;o.innerHTML='';armed=null}
+var tt=null;
+function toast(msg){var t=$('#toast');t.textContent=msg;t.hidden=false;clearTimeout(tt);tt=setTimeout(function(){t.hidden=true},3200)}
+var showErr=function(m){var e=$('#err');if(e){e.textContent=m}};
+var opts=function(arr,cur){return arr.map(function(a){return '<option'+(a===cur?' selected':'')+'>'+esc(a)+'</option>'}).join('')};
+
+function medForm(m){
+  var n=!m;m=m||{nome:'',un:'comprimidos',lote:'',val:'',qty:0,min:0,ctrl:false,loc:''};
+  openModal(n?'Novo medicamento':'Editar medicamento',
+   '<input type="hidden" id="f-id" value="'+esc(m.id||'')+'">'+
+   '<div class="field"><label for="f-nome">Nome e concentração</label><input id="f-nome" value="'+esc(m.nome)+'" placeholder="Ex.: Dipirona sódica 500 mg" autocomplete="off"></div>'+
+   '<div class="row2"><div class="field"><label for="f-un">Unidade</label><select id="f-un">'+opts(UNITS,m.un)+'</select></div><div class="field"><label for="f-loc">Local de armazenamento</label><input id="f-loc" value="'+esc(m.loc)+'" placeholder="Ex.: Prateleira A1"></div></div>'+
+   '<div class="row2"><div class="field"><label for="f-lote">Lote</label><input id="f-lote" value="'+esc(m.lote)+'"></div><div class="field"><label for="f-val">Validade</label><input id="f-val" type="date" value="'+esc(m.val)+'"></div></div>'+
+   '<div class="row2"><div class="field"><label for="f-qty">'+(n?'Quantidade inicial em estoque':'Quantidade em estoque')+'</label><input id="f-qty" type="number" min="0" step="1" inputmode="numeric" value="'+m.qty+'"></div><div class="field"><label for="f-min">Estoque mínimo</label><input id="f-min" type="number" min="0" step="1" inputmode="numeric" value="'+m.min+'"></div></div>'+
+   (n?'':'<p class="hint">Se você mudar a quantidade, a diferença fica registrada como ajuste no histórico. Para novas compras, use “Repor”.</p>')+
+   '<div class="check"><input id="f-ctrl" type="checkbox"'+(m.ctrl?' checked':'')+'><label for="f-ctrl">Medicamento controlado (exige número da receita na saída)</label></div>',
+   (n?'':'<button type="button" class="btn btn-danger spacer" data-act="del-med">Excluir</button>')+'<button type="button" class="btn" data-act="close">Cancelar</button><button type="submit" class="btn btn-primary">'+(n?'Cadastrar':'Salvar')+'</button>');
+}
+function restockForm(m){
+  openModal('Repor estoque',
+   '<input type="hidden" id="f-id" value="'+esc(m.id)+'">'+
+   '<p><span class="nm">'+esc(m.nome)+'</span><br><span class="hint">Atual: '+nf.format(m.qty)+' '+esc(m.un)+' · mínimo '+nf.format(m.min)+'</span></p>'+
+   '<div class="row2"><div class="field"><label for="f-q">Quantidade recebida</label><input id="f-q" type="number" min="1" step="1" inputmode="numeric"></div><div class="field"><label for="f-date">Data de recebimento</label><input id="f-date" type="date" max="'+todayIso()+'" value="'+todayIso()+'"></div></div>'+
+   '<div class="row2"><div class="field"><label for="f-lote">Lote</label><input id="f-lote" value="'+esc(m.lote)+'"></div><div class="field"><label for="f-val">Validade do lote</label><input id="f-val" type="date" value="'+esc(m.val)+'"></div></div>'+
+   '<div class="field"><label for="f-obs">Origem (fornecedor ou nota fiscal)</label><input id="f-obs" placeholder="Ex.: NF 48211, Distribuidora Sul"></div>'+
+   '<p class="hint">Se o lote ou a validade mudarem, o cadastro passa a refletir o lote mais recente.</p>',
+   '<button type="button" class="btn" data-act="close">Cancelar</button><button type="submit" class="btn btn-primary">Registrar entrada</button>');
+}
+function moveForm(preId){
+  var act=S.emps.filter(function(e){return e.status==='Ativo'});
+  var ml=S.meds.slice().sort(function(a,b){return a.nome.localeCompare(b.nome,'pt-BR')});
+  var mo=ml.map(function(m){
+    var bad=daysTo(m.val)<0,zero=m.qty<=0;
+    return '<option value="'+esc(m.id)+'"'+(bad||zero?' disabled':'')+(m.id===preId?' selected':'')+'>'+esc(m.nome)+(bad?' (vencido)':zero?' (sem estoque)':' — '+nf.format(m.qty)+' disp.')+'</option>';
+  }).join('');
+  openModal('Registrar saída',
+   '<div class="field"><label for="f-med">Medicamento</label><select id="f-med"><option value="">Selecione…</option>'+mo+'</select><span class="hint" id="f-avail"></span></div>'+
+   '<div class="row2"><div class="field"><label for="f-q">Quantidade</label><input id="f-q" type="number" min="1" step="1" inputmode="numeric"></div><div class="field"><label for="f-date">Data da saída</label><input id="f-date" type="date" max="'+todayIso()+'" value="'+todayIso()+'"></div></div>'+
+   '<div class="row2"><div class="field"><label for="f-emp">Responsável pela retirada</label><select id="f-emp"><option value="">Selecione…</option>'+act.map(function(e){return '<option value="'+esc(e.id)+'">'+esc(e.nome)+' — '+esc(e.setor)+'</option>'}).join('')+'</select>'+(act.length?'':'<span class="hint">Nenhum funcionário ativo encontrado. Cadastre ou ative um na aba Funcionários.</span>')+'</div><div class="field"><label for="f-dest">Destino</label><input id="f-dest" list="dests" placeholder="Setor, leito ou paciente"><datalist id="dests">'+['Pronto atendimento','UTI','Dispensação balcão','Centro cirúrgico','Ambulatório'].map(function(d){return '<option value="'+d+'">'}).join('')+'</datalist></div></div>'+
+   '<div class="field" id="f-rec-wrap" hidden><label for="f-rec">Nº da receita (obrigatório para controlados)</label><input id="f-rec" autocomplete="off"></div>'+
+   '<div class="field"><label for="f-obs">Observação</label><input id="f-obs" placeholder="Opcional"></div>',
+   '<button type="button" class="btn" data-act="close">Cancelar</button><button type="submit" class="btn btn-primary">Registrar saída</button>');
+  updAvail();
+}
+function updAvail(){
+  var s=$('#f-med');if(!s)return;
+  var m=getMed(s.value),a=$('#f-avail'),w=$('#f-rec-wrap');
+  a.textContent=m?('Disponível: '+nf.format(m.qty)+' '+m.un+' · lote '+(m.lote||'—')+' · validade '+fmtDate(m.val)):'';
+  w.hidden=!(m&&m.ctrl);
+}
+function empForm(e){
+  var n=!e;e=e||{nome:'',mat:'',cargo:'',setor:'',email:'',tel:'',adm:todayIso(),status:'Ativo'};
+  var setores=[];S.emps.forEach(function(x){if(x.setor&&setores.indexOf(x.setor)<0)setores.push(x.setor)});
+  openModal(n?'Novo funcionário':'Editar funcionário',
+   '<input type="hidden" id="f-id" value="'+esc(e.id||'')+'">'+
+   '<div class="field"><label for="f-nome">Nome completo</label><input id="f-nome" value="'+esc(e.nome)+'" autocomplete="off"></div>'+
+   '<div class="row2"><div class="field"><label for="f-cargo">Cargo</label><input id="f-cargo" value="'+esc(e.cargo)+'" placeholder="Ex.: Técnico de enfermagem"></div><div class="field"><label for="f-setor">Setor</label><input id="f-setor" list="setores" value="'+esc(e.setor)+'"><datalist id="setores">'+setores.map(function(s){return '<option value="'+esc(s)+'">'}).join('')+'</datalist></div></div>'+
+   '<div class="row2"><div class="field"><label for="f-mat">Matrícula</label><input id="f-mat" value="'+esc(e.mat)+'" inputmode="numeric"></div><div class="field"><label for="f-adm">Data de admissão</label><input id="f-adm" type="date" value="'+esc(e.adm)+'"></div></div>'+
+   '<div class="row2"><div class="field"><label for="f-email">E-mail</label><input id="f-email" type="text" inputmode="email" value="'+esc(e.email)+'"></div><div class="field"><label for="f-tel">Telefone</label><input id="f-tel" type="tel" value="'+esc(e.tel)+'" placeholder="(00) 00000-0000"></div></div>'+
+   '<div class="field"><label for="f-status">Status</label><select id="f-status">'+opts(['Ativo','Afastado','Desligado'],e.status)+'</select><span class="hint">Apenas funcionários ativos aparecem como responsáveis ao registrar uma saída.</span></div>',
+   (n?'':'<button type="button" class="btn btn-danger spacer" data-act="del-emp">Excluir</button>')+'<button type="button" class="btn" data-act="close">Cancelar</button><button type="submit" class="btn btn-primary">'+(n?'Cadastrar':'Salvar')+'</button>');
+}
+
+/* ---------- ações no banco ---------- */
+
+/* ---------- eventos ---------- */
+document.addEventListener('click',function(ev){
+  if(ev.target.id==='overlay'){closeModal();return}
+  var b=ev.target.closest('[data-act]');if(!b)return;
+  var a=b.getAttribute('data-act'),id=b.getAttribute('data-id');
+  if(a==='close')closeModal();
+  else if(a==='go'){location.hash='#'+b.getAttribute('data-v')}
+  else if(a==='new-med')medForm();
+  else if(a==='edit-med'){var m=getMed(id);if(m)medForm(m)}
+  else if(a==='restock'){var m2=getMed(id);if(m2)restockForm(m2)}
+  else if(a==='new-move')loadAll().then(function(){moveForm()});
+  else if(a==='new-emp')empForm();
+  else if(a==='edit-emp'){var e2=getEmp(id);if(e2)empForm(e2)}
+  else if(a==='chip'){var g=b.getAttribute('data-g');ui[g==='med'?'medF':g==='move'?'moveT':'empF']=b.getAttribute('data-v');render()}
+  else if(a==='retry'){dbState='sync';render();loadAll()}
+  else if(a==='del-med'||a==='del-emp'){
+    if(armed!==a){armed=a;b.textContent='Confirmar exclusão';b.classList.add('armed');return}
+    var fid=$('#f-id').value;
+    b.disabled=true;
+    api('DELETE','/api/'+(a==='del-med'?'medicamentos':'funcionarios')+'/'+fid).then(loadAll).then(function(){closeModal();toast('Registro excluído')}).catch(function(e){b.disabled=false;armed=null;b.classList.remove('armed');b.textContent='Excluir';showErr(errMsg(e))});
+  }
+});
+document.addEventListener('keydown',function(e){if(e.key==='Escape'&&!$('#overlay').hidden)closeModal()});
+document.addEventListener('input',function(e){
+  var t=e.target.id;
+  if(t==='med-q'){ui.medQ=e.target.value;$('#med-rows').innerHTML=medRows()}
+  else if(t==='move-q'){ui.moveQ=e.target.value;$('#move-rows').innerHTML=moveRows()}
+  else if(t==='emp-q'){ui.empQ=e.target.value;$('#emp-rows').innerHTML=empRows()}
+});
+document.addEventListener('change',function(e){if(e.target.id==='f-med')updAvail()});
+window.addEventListener('hashchange',function(){closeModal();render();window.scrollTo(0,0)});
+
+var val=function(id){var el=$('#'+id);return el?el.value.trim():''};
+document.addEventListener('submit',function(ev){
+  if(ev.target.id!=='mform')return;
+  ev.preventDefault();showErr('');
+  if(saving)return;
+  if(dbState==='off')return showErr('Sem conexão com o servidor. Verifique se ele está ligado.');
+  var title=$('.modal-h h2').textContent,id=val('f-id'),task=null,msg='';
+  var stamp=function(){return Date.now()};
+
+  if(title==='Novo medicamento'||title==='Editar medicamento'){
+    var nome=val('f-nome'),qty=parseInt(val('f-qty'),10),min=parseInt(val('f-min'),10),v=val('f-val');
+    if(!nome)return showErr('Informe o nome e a concentração do medicamento.');
+    if(!v)return showErr('Informe a validade.');
+    if(isNaN(qty)||qty<0)return showErr('A quantidade em estoque deve ser zero ou maior.');
+    if(isNaN(min)||min<0)return showErr('O estoque mínimo deve ser zero ou maior.');
+    var dup=S.meds.some(function(m){return m.id!==id&&m.nome.toLowerCase()===nome.toLowerCase()&&(m.lote||'')===val('f-lote')});
+    if(dup)return showErr('Já existe um medicamento com esse nome e lote.');
+    var d={nome:nome,un:val('f-un'),loc:val('f-loc'),lote:val('f-lote'),val:v,min:min,ctrl:$('#f-ctrl').checked};
+    d.qty=qty;
+    if(id){
+      task=function(){return api('PUT','/api/medicamentos/'+id,d)};
+      msg='Medicamento atualizado';
+    }else{
+      task=function(){return api('POST','/api/medicamentos',d)};
+      msg='Medicamento cadastrado';
+    }
+  }else if(title==='Repor estoque'){
+    var m=getMed(id),q=parseInt(val('f-q'),10),v2=val('f-val');
+    if(!m)return showErr('Medicamento não encontrado. Feche e tente de novo.');
+    if(isNaN(q)||q<1)return showErr('Informe a quantidade recebida (mínimo 1).');
+    if(!v2)return showErr('Informe a validade do lote.');
+    if(daysTo(v2)<0)return showErr('Esse lote já está vencido e não deve entrar no estoque.');
+    var lote=val('f-lote')||m.lote||'',obs=val('f-obs'),dt=val('f-date')||todayIso();
+    task=function(){return api('POST','/api/reposicoes',{medId:m.id,qty:q,date:dt,lote:lote,val:v2,origem:obs})};
+    msg='Entrada registrada: +'+nf.format(q)+' '+m.un;
+  }else if(title==='Registrar saída'){
+    var md=getMed(val('f-med')),qq=parseInt(val('f-q'),10),em=getEmp(val('f-emp')),dest=val('f-dest'),rec=val('f-rec'),dt2=val('f-date');
+    if(!md)return showErr('Selecione o medicamento.');
+    if(isNaN(qq)||qq<1)return showErr('Informe a quantidade (mínimo 1).');
+    if(qq>md.qty)return showErr('Quantidade maior que o estoque disponível ('+nf.format(md.qty)+' '+md.un+').');
+    if(!dt2)return showErr('Informe a data da saída.');
+    if(!em)return showErr('Selecione o responsável pela retirada.');
+    if(!dest)return showErr('Informe o destino da saída.');
+    if(md.ctrl&&!rec)return showErr('Medicamento controlado: informe o número da receita.');
+    var obs2=val('f-obs'),left=md.qty-qq;
+    task=function(){return api('POST','/api/saidas',{medId:md.id,qty:qq,empId:em.id,dest:dest,rec:rec,date:dt2,obs:obs2})};
+    msg='Saída registrada: −'+nf.format(qq)+' '+md.un+(left<=md.min?' · estoque abaixo do mínimo':'');
+  }else{
+    var nm=val('f-nome');
+    if(!nm)return showErr('Informe o nome do funcionário.');
+    if(!val('f-cargo'))return showErr('Informe o cargo.');
+    if(!val('f-setor'))return showErr('Informe o setor.');
+    if(!val('f-mat'))return showErr('Informe a matrícula.');
+    if(S.emps.some(function(e){return e.id!==id&&e.mat===val('f-mat')}))return showErr('Essa matrícula já está em uso.');
+    var em2={nome:nm,cargo:val('f-cargo'),setor:val('f-setor'),mat:val('f-mat'),adm:val('f-adm'),email:val('f-email'),tel:val('f-tel'),status:val('f-status')};
+    task=function(){return id?api('PUT','/api/funcionarios/'+id,em2):api('POST','/api/funcionarios',em2)};
+    msg=id?'Funcionário atualizado':'Funcionário cadastrado';
+  }
+
+  saving=true;
+  var sb=ev.target.querySelector('button[type=submit]');if(sb)sb.disabled=true;
+  Promise.resolve().then(task).then(loadAll).then(function(){closeModal();toast(msg)}).catch(function(e){
+    saving=false;if(sb)sb.disabled=false;showErr(errMsg(e));
+  });
+});
+
+render();
+initDb();
+})();
+</script>
+
+</body></html>
